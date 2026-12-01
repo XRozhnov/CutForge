@@ -1,0 +1,96 @@
+name: Build CutForge
+
+# Put CutForge.zip in the repository root and this file at .github/workflows/build.yml.
+# The workflow unpacks the zip itself, builds the Rust core for each ABI, then builds the APKs.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack CutForge.zip
+        run: |
+          set -e
+          test -f CutForge.zip || { echo "CutForge.zip not found in the repository root"; exit 1; }
+          rm -rf CutForge
+          unzip -q -o CutForge.zip
+          test -d CutForge/app && test -d CutForge/rust
+          ls CutForge
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk (with retries)
+        run: |
+          for i in 1 2 3; do
+            cargo install cargo-ndk --locked && exit 0
+            echo "cargo-ndk install failed (attempt $i), retrying..."; sleep 20
+          done
+          exit 1
+
+      - name: Rust engine tests
+        working-directory: CutForge/rust
+        run: |
+          for i in 1 2 3; do
+            cargo test --lib && exit 0
+            echo "cargo test failed (attempt $i); a network error here is not a code bug"; sleep 20
+          done
+          exit 1
+
+      - name: Build native library for all ABIs
+        working-directory: CutForge/rust
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "Using NDK: $ANDROID_NDK_HOME"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
+          find ../app/src/main/jniLibs -name '*.so'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APKs (with retries for dependency download failures such as HTTP 429)
+        working-directory: CutForge
+        run: |
+          for i in 1 2 3; do
+            gradle assembleDebug --no-daemon --stacktrace && exit 0
+            echo "Gradle failed (attempt $i). If the log shows 429/timeouts it is a network issue, not code."; sleep 30
+          done
+          exit 1
+
+      - name: List APKs
+        run: find CutForge/app/build/outputs/apk -name '*.apk' -exec ls -l {} \;
+
+      - name: "APK for a normal phone (2018+): arm64-v8a"
+        uses: actions/upload-artifact@v4
+        with:
+          name: CutForge-INSTALL-THIS-arm64-v8a
+          path: CutForge/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+
+      - name: APK for old 32-bit phones
+        uses: actions/upload-artifact@v4
+        with:
+          name: CutForge-armeabi-v7a
+          path: CutForge/app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
+          if-no-files-found: error
+
+      - name: Universal APK (unsure phone or emulator, bigger)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CutForge-universal
+          path: CutForge/app/build/outputs/apk/debug/app-universal-debug.apk
+          if-no-files-found: error
